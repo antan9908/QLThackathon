@@ -45,8 +45,8 @@ class GateOperation(BaseModel):
 
 
 class CircuitPlan(BaseModel):
-    title: str
-    explanation: str
+    title: str = Field(max_length=100)
+    explanation: str = Field(max_length=800)
     num_qubits: int = Field(ge=1, le=8)
     operations: list[GateOperation] = Field(max_length=256)
     refined_operations: list[GateOperation] = Field(default_factory=list, max_length=256)
@@ -69,16 +69,24 @@ class _GeminiRateLimiter:
         self._blocked_until = 0.0
         self._in_flight = False
 
-    def acquire(self) -> None:
-        with self._lock:
-            now = time.monotonic()
-            wait = max(self._next_request_at, self._blocked_until) - now
-            if self._in_flight:
-                wait = max(wait, 2.0)
-            if wait > 0:
+    def acquire(self, *, wait_for_slot: bool = False) -> None:
+        wait_deadline = time.monotonic() + self._min_interval if wait_for_slot else 0.0
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                wait = max(self._next_request_at, self._blocked_until) - now
+                if self._in_flight:
+                    wait = max(wait, 2.0)
+                if wait <= 0:
+                    self._next_request_at = now + self._min_interval
+                    self._in_flight = True
+                    return
+            if not wait_for_slot:
                 raise PlannerError(f"Gemini is rate-limited locally. Retry in {ceil(wait)} seconds.")
-            self._next_request_at = now + self._min_interval
-            self._in_flight = True
+            remaining = wait_deadline - time.monotonic()
+            if remaining <= 0:
+                raise PlannerError("Gemini is rate-limited locally; the repair attempt was skipped.")
+            time.sleep(min(wait, remaining))
 
     def release(self) -> None:
         with self._lock:
@@ -213,50 +221,27 @@ _GEMINI_PLAN_SCHEMA = {
                 "propertyOrdering": ["gate", "qubits", "angle"],
             },
         },
-        "refined_operations": {
-            "type": "ARRAY",
-            "description": "An exactly equivalent unitary circuit with fewer routing or entangling gates when possible. If unsure, repeat operations unchanged.",
-            "items": {
-                "type": "OBJECT",
-                "properties": {
-                    "gate": {"type": "STRING", "enum": ["h", "x", "y", "z", "s", "t", "rx", "ry", "rz", "cx", "cz", "cp", "swap", "ccx", "mcx", "mcp"]},
-                    "qubits": {"type": "ARRAY", "items": {"type": "INTEGER"}},
-                    "angle": {"type": "NUMBER"},
-                },
-                "required": ["gate", "qubits"],
-                "propertyOrdering": ["gate", "qubits", "angle"],
-            },
-        },
         "assumptions": {"type": "ARRAY", "items": {"type": "STRING"}},
         "output_qubits": {"type": "ARRAY", "items": {"type": "INTEGER"}, "description": "Qubits that encode the requested answer, ordered from leftmost output bit to rightmost."},
         "output_label": {"type": "STRING", "description": "Short label for the selected output register, e.g. measured secret or receiver."},
     },
-    "required": ["title", "explanation", "num_qubits", "operations", "refined_operations", "assumptions"],
-    "propertyOrdering": ["title", "explanation", "num_qubits", "operations", "refined_operations", "assumptions"],
+    "required": ["title", "explanation", "num_qubits", "operations", "assumptions"],
+    "propertyOrdering": ["title", "explanation", "num_qubits", "operations", "assumptions", "output_qubits", "output_label"],
 }
 
 
-def _plan_with_gemini(prompt: str, api_key: str, model: str) -> CircuitPlan:
-    instructions = """You are a quantum-circuit compiler. Translate the user's natural-language task into a correct logical circuit, including standard algorithms, arithmetic, state preparation, and output decoding. Plan the algorithm first, then emit its gates; do not substitute a similarly named but different circuit. Use zero-based Qiskit qubit indices, with printed bitstrings in q[n-1]...q[0] order. Measurements are added by the simulator.
+class _GeminiPlanValidationError(PlannerError):
+    """A parsed Gemini candidate that failed local circuit validation."""
 
-Use H/X/Y/Z/S/T, RX/RY/RZ, CX/CZ/CP, SWAP, CCX (Toffoli), MCX, and MCP. For CCX/MCX/MCP, list controls first and target last; MCP also requires its angle in radians. Circuit routing and decomposition of multi-controlled gates are done by Qiskit after planning. Keep the circuit within 8 qubits and 256 operations.
 
-For iterative algorithms, preserve the requested iteration count. Grover: apply H to all search qubits; implement the oracle by X-conjugating zero positions of the marked string around one MCP(π) across all search qubits; implement each diffuser as H-all, X-all, MCP(π), X-all, H-all. The target string is written q[n-1]...q[0]. Use the MCP macro gate; Qiskit decomposes it. Bernstein-Vazirani uses one phase-kickback ancilla and an answer register of input qubits. Phase estimation uses controlled powers of the unitary, inverse QFT, and the counting register as output. Teleportation includes Bell-pair preparation, Bell-basis operations, and receiver corrections. Arithmetic uses reversible XOR and Toffoli logic. A single-qubit probability p is prepared by RY(2 asin(sqrt(p))). For requested state vectors, preserve amplitudes and relative phases.
-
-Set output_qubits to the answer register only when ancillary/work qubits should not be included in the reported answer; order them leftmost output bit first (the same order as the displayed bitstring). Set output_label to a concise label. Otherwise leave output_qubits empty. Populate assumptions where conventions are ambiguous.
-
-Return a logical circuit first without hardware-routing SWAPs. Propose refined_operations only if you can guarantee exactly the same unitary for every input state; otherwise copy operations unchanged. Never remove requested operations or change semantics. Return only schema-valid JSON, no code or markdown."""
-    payload = {
-        "systemInstruction": {"parts": [{"text": instructions}]},
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {
-                    "temperature": 0.1,
-            "maxOutputTokens": 8192,
-            "responseMimeType": "application/json",
-            "responseSchema": _GEMINI_PLAN_SCHEMA,
-        },
-    }
-    _GEMINI_RATE_LIMITER.acquire()
+def _gemini_generate_text(
+    prompt: str,
+    api_key: str,
+    model: str,
+    *,
+    wait_for_slot: bool = False,
+) -> str:
+    _GEMINI_RATE_LIMITER.acquire(wait_for_slot=wait_for_slot)
     try:
         try:
             gemini_timeout = max(5.0, float(os.environ.get("GEMINI_TIMEOUT_SECONDS", "20")))
@@ -265,9 +250,28 @@ Return a logical circuit first without hardware-routing SWAPs. Propose refined_o
         response = requests.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
             headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-            json=payload,
+            json={
+                "systemInstruction": {"parts": [{"text": (
+                    "Compile the request as a correct logical Qiskit circuit. Use zero-based qubits, "
+                    "bitstrings q[n-1]...q[0], and only schema gates. MCP/MCX/CCX controls come first, "
+                    "target last; angles are radians. Do not include measurements or routing SWAPs. "
+                    "Keep title/explanation short, assumptions empty unless needed, and refined_operations empty; "
+                    "Qiskit validates, routes, simulates and optimizes locally. Select output_qubits only to omit ancillas. "
+                    "For Grover, apply the requested number of oracle-plus-diffuser iterations; use MCP(π) as a macro. "
+                    "For algorithms, implement their standard circuit and preserve the requested result."
+                )}]},
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "temperature": 0.1,
+                    "maxOutputTokens": 2048,
+                    "responseMimeType": "application/json",
+                    "responseSchema": _GEMINI_PLAN_SCHEMA,
+                },
+            },
             timeout=gemini_timeout,
         )
+    except requests.Timeout as exc:
+        raise PlannerError(f"Gemini did not respond within {gemini_timeout:g} seconds.") from exc
     except requests.RequestException as exc:
         raise PlannerError("Could not reach Gemini. Check the internet connection and retry.") from exc
     finally:
@@ -284,39 +288,58 @@ Return a logical circuit first without hardware-routing SWAPs. Propose refined_o
             retry_after = _gemini_retry_after(response, detail)
             _GEMINI_RATE_LIMITER.cooldown(retry_after)
             raise PlannerError(f"Gemini rate limit reached. Retry in about {ceil(retry_after)} seconds.")
-        message = f"Gemini request failed ({response.status_code})."
-        if detail:
-            message += f" {detail}"
-        raise PlannerError(message)
-
+        raise PlannerError(f"Gemini request failed ({response.status_code}). {detail[:200]}")
     try:
         body = response.json()
         candidates = body.get("candidates", [])
         if not candidates:
-            reason = body.get("promptFeedback", {}).get("blockReason")
-            if reason:
-                raise PlannerError(f"Gemini blocked the request ({reason}). Rephrase the circuit prompt.")
-            raise PlannerError("Gemini returned no circuit plan. Retry the request.")
+            reason = body.get("promptFeedback", {}).get("blockReason", "no candidate")
+            raise PlannerError(f"Gemini returned no plan ({reason}).")
         candidate = candidates[0]
         parts = candidate.get("content", {}).get("parts", [])
         text = next((part["text"] for part in parts if "text" in part), None)
         if not text:
-            finish = candidate.get("finishReason", "unknown")
-            raise PlannerError(f"Gemini returned no plan text (finish reason: {finish}). Retry the request.")
-        plan = CircuitPlan.model_validate_json(text)
-    except ValidationError as exc:
-        problems = "; ".join(
-            f"{'.'.join(str(part) for part in issue['loc'])}: {issue['msg']}"
-            for issue in exc.errors(include_input=False)[:4]
-        )
-        raise PlannerError(f"Gemini returned a plan with invalid fields: {problems}") from exc
+            raise PlannerError(f"Gemini returned no plan text ({candidate.get('finishReason', 'unknown')}).")
+        return text
     except PlannerError:
         raise
     except (KeyError, IndexError, StopIteration, TypeError, ValueError) as exc:
-        raise PlannerError(f"Gemini's response was not valid circuit-plan JSON: {exc}") from exc
-    if not plan.operations:
-        raise PlannerError("Gemini did not produce any gates. Add a circuit objective, such as a target state or algorithm.")
-    return plan
+        raise PlannerError(f"Gemini returned an unreadable response: {exc}") from exc
+
+
+def _plan_with_gemini(prompt: str, api_key: str, model: str) -> CircuitPlan:
+    """Return only a Qiskit-buildable, prompt-consistent Gemini plan."""
+    candidate_text = ""
+    last_issue = "Gemini returned no plan."
+    for attempt in range(2):
+        repair_prompt = prompt
+        if attempt:
+            repair_prompt += (
+                "\n\nYour prior plan failed local validation: " + last_issue[:350]
+                + "\nReturn a corrected complete JSON plan for the same request. Keep it concise; leave refined_operations empty."
+            )
+        candidate_text = _gemini_generate_text(
+            repair_prompt, api_key, model, wait_for_slot=bool(attempt)
+        )
+        try:
+            plan = CircuitPlan.model_validate_json(candidate_text)
+            if not plan.operations:
+                raise PlannerError("the operations list is empty")
+            if not plan.refined_operations:
+                plan.refined_operations = list(plan.operations)
+            _validate_plan_operations(plan)
+            _check_prompt_consistency(prompt, plan)
+            return plan
+        except ValidationError as exc:
+            last_issue = "; ".join(
+                f"{'.'.join(str(part) for part in issue['loc'])}: {issue['msg']}"
+                for issue in exc.errors(include_input=False)[:3]
+            )[:350]
+        except (PlannerError, TypeError, ValueError) as exc:
+            last_issue = str(exc)[:350]
+        if attempt:
+            break
+    raise PlannerError(f"Gemini plan failed local validation after one compact repair: {last_issue}")
 
 
 def _plan_with_ollama(prompt: str, model: str, base_url: str | None = None) -> CircuitPlan:
@@ -330,7 +353,7 @@ def _plan_with_ollama(prompt: str, model: str, base_url: str | None = None) -> C
 
 Supported gates: h,x,y,z,s,t,rx,ry,rz,cx,cz,cp,swap,ccx,mcx,mcp. For ccx/mcx/mcp, list controls first and target last; mcp also needs an angle in radians. Qiskit handles routing and decomposes multi-controlled gates. Use at most 8 qubits and 256 operations. Respect exact iteration counts. Grover: H all search qubits; oracle by X-conjugating zero positions of the marked string around one MCP(π) across the search register; each diffuser is H-all, X-all, MCP(π), X-all, H-all. Interpret the target left-to-right as q[n-1]...q[0], and emit MCP as one macro gate rather than decomposing it. Bernstein-Vazirani uses one phase-kickback ancilla and returns the input register. Phase estimation uses controlled powers and inverse QFT, returning the counting register. Teleportation needs Bell preparation, Bell-basis operations and receiver corrections. Arithmetic uses reversible XOR/Toffoli. A single-qubit probability p is prepared by RY(2 asin(sqrt(p))). Preserve requested state-vector amplitudes and relative phases.
 
-Set output_qubits to the answer register, leftmost bit first, when ancillas/work qubits should be omitted from the reported answer. Set output_label to a short description. Otherwise use an empty output_qubits list. Include assumptions for ambiguous conventions. Return JSON only with this shape: {"title":"...","explanation":"...","num_qubits":2,"operations":[{"gate":"h","qubits":[0]}],"refined_operations":[],"assumptions":[],"output_qubits":[],"output_label":""}. For RX/RY/RZ/CP/MCP include numeric radians. CX/CCX controls precede targets. Do not include measurements. For refined_operations, copy operations unchanged unless you can guarantee unitary equivalence. Do not add routing SWAPs."""
+Set output_qubits to the answer register, leftmost bit first, when ancillas/work qubits should be omitted from the reported answer. Set output_label to a short description. Otherwise use an empty output_qubits list. Include assumptions for ambiguous conventions. Return JSON only with this shape: {"title":"...","explanation":"...","num_qubits":2,"operations":[{"gate":"h","qubits":[0]}],"assumptions":[],"output_qubits":[],"output_label":""}. For RX/RY/RZ/CP/MCP include numeric radians. CX/CCX controls precede targets. Do not include measurements, refined_operations, or routing SWAPs; Qiskit handles them."""
     payload = {
         "model": model,
         "messages": [
